@@ -1,0 +1,39 @@
+flowchart LR
+  USER[Operator / browser] -->|loopback :3000| APP[Nginx static portfolio]
+
+  subgraph DELIVERY[Application delivery - configured; Jenkins runtime pending]
+    GH[GitHub portfolio repository] --> JEN[Jenkins Linux agent]
+    JEN --> VAL[HTTPS and allowlist validation]
+    VAL --> TEST[Python tests, npm tests if present, lint, audit]
+    TEST --> SCAN[Trivy filesystem and image scans]
+    SCAN --> BUILD[Next.js static export and Docker build]
+    BUILD --> IMAGE[Versioned Nginx image]
+    IMAGE -. optional Jenkins credential .-> REG[Docker Hub]
+    IMAGE --> DEPLOY[Candidate health check, local deployment, rollback]
+    DEPLOY --> APP
+  end
+
+  subgraph WINDOWS[Windows 11 demonstration host]
+    HOST[Windows host CPU / memory / disk / network] --> EXP[Windows Exporter :9182]
+    EXP -->|host.docker.internal| PROM[Prometheus container :9090]
+    PROM --> GRAF[Grafana container :3001]
+    PROM --> CTRL[Python controller container]
+    CTRL -->|measured policy; HYBRIDOPS_MODE=simulate| DEC[Structured decisions only]
+  end
+
+  subgraph CLOUD[AWS overflow - explicitly gated target state]
+    APPROVAL[Named temporary profile + operator approval]
+    APPROVAL --> TF[Terraform / CloudFormation]
+    TF --> EC2[EC2 + Docker + immutable app image]
+    EC2 --> HEALTH[Application health verification]
+    HEALTH --> ROUTER[Traffic router: activate, drain, return home]
+  end
+
+  DEC -. no automatic invocation .-> APPROVAL
+  REG -. public immutable image required .-> EC2
+  APP -. home target; routing integration not implemented .-> ROUTER
+
+  classDef implemented fill:#e8f4ea,stroke:#238636,color:#123;
+  classDef pending fill:#fff4d6,stroke:#b78103,color:#321;
+  class GH,JEN,VAL,TEST,SCAN,BUILD,IMAGE,DEPLOY,APP,HOST,EXP,PROM,GRAF,CTRL,DEC implemented;
+  class APPROVAL,TF,EC2,HEALTH,ROUTER pending;

@@ -1,0 +1,43 @@
+# Environment files (keep the committed template only).
+.env
+.env.*
+!.env.example
+
+# AWS credentials and local cloud configuration.
+.aws/
+aws_credentials
+credentials
+
+# Terraform state, plans, caches and variable files.
+*.tfvars
+*.tfstate
+*.tfstate.*
+.terraform/
+tfplan
+*.tfplan
+
+# Private keys, certificates with private material, and secret files.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pk
+*.priv
+*.private
+*.asc
+*.token
+id_rsa
+id_ed25519
+secrets/
+secret/
+.secrets/
+*.secret
+*.secrets
+*.credentials
+reports/
+app/
+
+__pycache__/
+*.pyc

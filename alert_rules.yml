@@ -1,0 +1,18 @@
+groups:
+  - name: homelab-capacity
+    rules:
+      - alert: HomelabCPUHigh
+        expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m]))) > 75
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Homelab CPU usage is above the scale-out threshold"
+          description: "CPU has remained above 75 percent for 3 minutes. Evaluate overflow capacity."
+      - alert: HomelabDiskSpaceLow
+        expr: 100 * (node_filesystem_avail_bytes{mountpoint="/",fstype!="rootfs"} / node_filesystem_size_bytes{mountpoint="/",fstype!="rootfs"}) < 15
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Homelab root filesystem has less than 15 percent free"

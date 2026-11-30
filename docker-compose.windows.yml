@@ -1,0 +1,85 @@
+# Windows 11 demo host: use native windows_exporter for real Windows metrics.
+# Prometheus and Grafana run as Linux containers in Docker Desktop.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: hybridops-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.windows.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alert_rules.windows.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus-windows-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    mem_limit: 1g
+    cpus: 1.0
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    container_name: hybridops-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:?Set GF_SECURITY_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - grafana-windows-data:/var/lib/grafana
+      - ./grafana/provisioning/windows-datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/windows-dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/windows-dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+
+  controller:
+    build:
+      context: .
+      dockerfile: Dockerfile.controller
+    image: hybridops-controller:1.0.0
+    container_name: hybridops-controller
+    profiles: ["demo"]
+    restart: unless-stopped
+    environment:
+      HYBRIDOPS_MODE: ${HYBRIDOPS_MODE:-simulate}
+      METRIC_PROFILE: windows_memory
+      MEMORY_FREE_METRIC: ${MEMORY_FREE_METRIC:-windows_memory_physical_free_bytes}
+      MEMORY_TOTAL_METRIC: ${MEMORY_TOTAL_METRIC:-windows_memory_physical_total_bytes}
+      PROMETHEUS_URL: http://prometheus:9090
+      SCALE_OUT_THRESHOLD: ${SCALE_OUT_THRESHOLD:-40}
+      SCALE_IN_THRESHOLD: ${SCALE_IN_THRESHOLD:-30}
+      SCALE_OUT_SECONDS: ${SCALE_OUT_SECONDS:-30}
+      SCALE_IN_SECONDS: ${SCALE_IN_SECONDS:-60}
+      SCALE_COOLDOWN_SECONDS: ${SCALE_COOLDOWN_SECONDS:-10}
+      SCALE_SAMPLE_INTERVAL_SECONDS: ${SCALE_SAMPLE_INTERVAL_SECONDS:-5}
+      METRIC_MAX_AGE_SECONDS: 30
+      MIN_HEALTHY_SAMPLES: 3
+      MAX_OVERFLOW_INSTANCES: 1
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: 0.5
+
+volumes:
+  prometheus-windows-data:
+  grafana-windows-data:

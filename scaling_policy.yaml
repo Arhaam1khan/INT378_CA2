@@ -1,0 +1,25 @@
+mode: "SIMULATE"  # The controller refuses any non-simulation mode.
+metric_profile: "windows_memory"
+memory_metrics:
+  free_bytes: "windows_memory_physical_free_bytes"
+  total_bytes: "windows_memory_physical_total_bytes"
+  used_percent_expression: "100 * (1 - free_bytes / total_bytes)"
+  sampling_interval_seconds: 5
+scale_out:
+  threshold_percent: 40
+  sustained_for_seconds: 30
+  cooldown_seconds: 600
+  action: "SCALE_OUT_REQUIRED (simulation only)"
+scale_in:
+  threshold_percent: 30
+  sustained_for_seconds: 60
+  cooldown_seconds: 600
+  action: "SCALE_IN_REQUIRED (simulation only)"
+  requires_manual_approval: true
+safety:
+  max_cloud_instances: 1
+  minimum_metric_samples: 3
+  max_metric_age_seconds: 30
+  unavailable_metrics_suppress_scaling: true
+  never_remove_last_healthy_target: true
+  preserve_stateful_data: true
