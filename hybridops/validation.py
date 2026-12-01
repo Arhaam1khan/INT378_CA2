@@ -1,41 +1,47 @@
-"""Parameter validation shared by Jenkins and unit tests."""
+"""Small, fail-closed validation helpers for dashboard submissions."""
 from __future__ import annotations
 
 import re
 from urllib.parse import urlsplit
 
-ALLOWED_REPOSITORY_PATHS = {"/Arhaam1khan/portfolio", "/Arhaam1khan/portfolio.git"}
-BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
-REGISTRY_PATTERN = re.compile(r"^docker\.io/[a-z0-9][a-z0-9_.-]{0,99}/[a-z0-9][a-z0-9_.-]{0,99}$")
+BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 
-def validate_submission(repository_url: str, git_ref: str, publish_image: bool,
-                        registry_image: str) -> None:
+def validate_repository_url(value: str) -> str:
+    """Return the canonical GitHub clone URL or raise ValueError."""
     try:
-        parsed = urlsplit(repository_url)
-        port = parsed.port
+        parsed = urlsplit(value.strip())
+        if parsed.port is not None:
+            raise ValueError
     except ValueError as exc:
-        raise ValueError("Repository URL is malformed") from exc
-    if (parsed.scheme != "https" or parsed.hostname != "github.com" or port is not None
-            or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment or parsed.path not in ALLOWED_REPOSITORY_PATHS):
-        raise ValueError("Repository is not the allowlisted HTTPS GitHub portfolio")
-    if not BRANCH_PATTERN.fullmatch(git_ref) or ".." in git_ref:
-        raise ValueError("Branch or tag is invalid")
-    if publish_image and not REGISTRY_PATTERN.fullmatch(registry_image):
-        raise ValueError("Registry image must be docker.io/namespace/repository")
+        raise ValueError("Enter a valid HTTPS GitHub repository URL.") from exc
+    parts = parsed.path.strip("/").split("/")
+    if (parsed.scheme != "https" or parsed.hostname != "github.com" or
+            parsed.username or parsed.password or parsed.query or parsed.fragment or
+            len(parts) != 2 or not all(parts) or not re.fullmatch(r"[A-Za-z0-9_.-]+", parts[0]) or
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", parts[1].removesuffix(".git"))):
+        raise ValueError("Use a public repository URL in the form https://github.com/owner/repository.")
+    return f"https://github.com/{parts[0]}/{parts[1].removesuffix('.git')}.git"
+
+
+def validate_branch(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ""
+    if value.startswith("-") or ".." in value or "//" in value or not BRANCH_PATTERN.fullmatch(value):
+        raise ValueError("Branch name contains unsupported characters.")
+    return value
 
 
 if __name__ == "__main__":
-    import os
+    import sys
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: python -m hybridops.validation REPOSITORY_URL BRANCH DEPLOYMENT_ID")
     try:
-        validate_submission(
-            os.getenv("REPOSITORY_URL", ""),
-            os.getenv("GIT_REF", ""),
-            os.getenv("PUBLISH_IMAGE", "false").lower() == "true",
-            os.getenv("REGISTRY_IMAGE", ""),
-        )
+        validate_repository_url(sys.argv[1])
+        validate_branch(sys.argv[2])
+        if not re.fullmatch(r"[a-f0-9]{16}", sys.argv[3]):
+            raise ValueError("Deployment ID is invalid.")
     except ValueError as exc:
-        print(f"input_validation_failed: {exc}")
-        raise SystemExit(1)
-    print("input_validation_passed")
+        raise SystemExit(str(exc)) from exc
+    print("Submission validated.")

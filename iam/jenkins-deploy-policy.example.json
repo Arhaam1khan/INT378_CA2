@@ -1,0 +1,50 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StartAndReadOnlyTheBuildProject",
+      "Effect": "Allow",
+      "Action": ["codebuild:StartBuild", "codebuild:BatchGetBuilds"],
+      "Resource": "arn:aws:codebuild:REGION:ACCOUNT_ID:project/hybridops-app-build",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "codebuild:environment.environmentVariables.name": ["DEPLOYMENT_ID", "REPOSITORY_URL", "GIT_REF"]
+        }
+      }
+    },
+    {
+      "Sid": "DenyBuildspecOverrides",
+      "Effect": "Deny",
+      "Action": "codebuild:StartBuild",
+      "Resource": "arn:aws:codebuild:REGION:ACCOUNT_ID:project/hybridops-app-build",
+      "Condition": { "Null": { "codebuild:source.buildspec": "false" } }
+    },
+    {
+      "Sid": "ReadOnlyBuildReports",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::REPORTS_BUCKET/reports/*"
+    },
+    {
+      "Sid": "DeployOnlyToConfiguredInstance",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": [
+        "arn:aws:ssm:REGION::document/AWS-RunShellScript",
+        "arn:aws:ec2:REGION:ACCOUNT_ID:instance/INSTANCE_ID"
+      ]
+    },
+    {
+      "Sid": "ReadDeploymentCommandStatus",
+      "Effect": "Allow",
+      "Action": "ssm:GetCommandInvocation",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadConfiguredInstanceAddress",
+      "Effect": "Allow",
+      "Action": "ec2:DescribeInstances",
+      "Resource": "*"
+    }
+  ]
+}

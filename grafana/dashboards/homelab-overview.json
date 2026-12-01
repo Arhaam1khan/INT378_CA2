@@ -26,8 +26,16 @@
     },
     {
       "id": 4, "type": "timeseries", "title": "Network Receive (bytes/sec)", "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
-      "targets": [{"expr": "sum by(instance) (rate(node_network_receive_bytes_total{device!=\"lo\"}[2m]))", "legendFormat": "{{instance}}", "refId": "A"}],
+      "targets": [
+        {"expr": "sum by(instance) (rate(node_network_receive_bytes_total{device!=\"lo\"}[2m]))", "legendFormat": "Receive {{instance}}", "refId": "A"},
+        {"expr": "sum by(instance) (rate(node_network_transmit_bytes_total{device!=\"lo\"}[2m]))", "legendFormat": "Transmit {{instance}}", "refId": "B"}
+      ],
       "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []}, "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single"}}
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "Node Exporter Availability", "gridPos": {"x": 0, "y": 16, "w": 24, "h": 5},
+      "targets": [{"expr": "up{job=\"homelab-node\"}", "legendFormat": "{{instance}}", "refId": "A"}],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1}, "overrides": []}, "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single"}}
     }
   ]
 }

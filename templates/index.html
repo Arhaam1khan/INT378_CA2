@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HYBRIDOPS deployment dashboard</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="shell">
+    <header><div><p class="eyebrow">PRIVATE DEPLOYMENT CONTROL</p><h1>HYBRIDOPS</h1><p class="sub">Build from GitHub. Run on AWS.</p></div>
+      {% if logged_in %}<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="logout"><button class="quiet">Sign out</button></form>{% endif %}
+    </header>
+    {% if error %}<div class="notice" role="alert">{{ error }}</div>{% endif %}
+    {% if not logged_in %}
+    <section class="card login"><h2>Sign in</h2><p>Use your private dashboard password.</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><label for="password">Password</label><input id="password" name="password" type="password" required autocomplete="current-password"><button class="primary">Sign in</button></form>
+    </section>
+    {% else %}
+    <section class="card form-card"><div><p class="eyebrow">NEW DEPLOYMENT</p><h2>Deploy a repository</h2><p>Public GitHub repositories with Node.js, Next.js, or static sites are supported.</p></div>
+      <form method="post" id="deploy-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label for="repository">GitHub repository URL</label><input id="repository" name="repository" type="url" placeholder="https://github.com/owner/repository" required>
+        <label for="branch">Branch <span class="muted">(leave blank for the default)</span></label><input id="branch" name="branch" placeholder="main" maxlength="100">
+        <label class="check"><input type="checkbox" name="cost_ack" value="yes" required><span>I understand AWS resources can incur charges while the application is running.</span></label>
+        <button class="primary">Deploy to AWS</button>
+      </form>
+    </section>
+    <section class="history"><div class="section-title"><div><p class="eyebrow">PIPELINE</p><h2>Recent deployments</h2></div><span class="muted">Refreshes automatically</span></div>
+      <div id="deployments" class="cards">
+      {% for item in items %}
+        <article class="card deployment" data-id="{{ item.id }}">
+          <div class="deploy-head"><div><h3>{{ item.application }}</h3><a href="{{ item.repository }}" target="_blank" rel="noopener">{{ item.repository }}</a></div><span class="badge {{ item.status|lower }}">{{ item.status }}</span></div>
+          <dl><div><dt>Branch</dt><dd data-field="branch">{{ item.branch }}</dd></div><div><dt>Framework</dt><dd data-field="framework">{{ item.framework }}</dd></div><div><dt>Stage</dt><dd data-field="stage">{{ item.stage }}</dd></div><div><dt>Build</dt><dd data-field="build">{{ item.build }}</dd></div><div><dt>Security</dt><dd data-field="security">{{ item.security }}</dd></div><div><dt>Docker image</dt><dd data-field="image">{{ item.image }}</dd></div><div><dt>AWS infrastructure</dt><dd data-field="infrastructure">{{ item.infrastructure }}</dd></div><div><dt>AWS deployment</dt><dd data-field="deployment">{{ item.deployment }}</dd></div><div><dt>Submitted</dt><dd>{{ item.timestamp }}</dd></div><div><dt>Completed</dt><dd data-field="completed">{{ item.completed or 'In progress' }}</dd></div></dl>
+          {% if item.url %}<a class="app-link" data-field="url" href="{{ item.url }}" target="_blank" rel="noopener">Open deployed application ↗</a>{% endif %}
+          <p class="error-text" data-field="error" {% if not item.error %}hidden{% endif %}>{{ item.error }}</p>
+        </article>
+      {% else %}<div class="empty card">No deployments yet. Submit a public GitHub repository to begin.</div>{% endfor %}
+      </div>
+    </section>
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    {% endif %}
+    <footer>Dashboard access should stay on your NetBird network. Do not expose this port to the public internet.</footer>
+  </main>
+</body>
+</html>

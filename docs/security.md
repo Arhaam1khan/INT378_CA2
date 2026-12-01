@@ -1,0 +1,12 @@
+# Security controls
+
+- **Dashboard:** accepts only HTTPS URLs hosted on `github.com`, rejects URL credentials and ports, has login protection, constant-time password/token comparisons, HTTP-only SameSite cookies, CSRF checks, a private bind default, and a callback bearer token. Keep `/etc/hybridops/dashboard.env` root-owned and mode `0600`. Bind to a NetBird interface and do not configure public port forwarding.
+- **Jenkins:** remains on the homelab and orchestrates only. It does not check out and execute application build scripts on its privileged Docker agent. Its AWS identity needs the restricted permissions described in `iam/jenkins-deploy-policy.example.json`; replace placeholders and scope it to one project, bucket and EC2 instance.
+- **CodeBuild:** executes untrusted repositories in a separate AWS build container. The role writes its own logs/reports and pushes to the project's ECR repository. It cannot create EC2/IAM resources. The CodeBuild role is still available to code running in that build, so keep its permissions narrow and do not add application secrets to build variables.
+- **Gitleaks:** scans submitted source with redaction. Any detected secret blocks deployment. Do not place credentials in a submitted repository.
+- **Trivy:** emits filesystem and image vulnerability reports. CRITICAL vulnerabilities block deployment. HIGH findings are reported and do not currently block; review them before a demonstration or production use. Medium/low findings are not used as a release gate. No findings are silently suppressed.
+- **Docker/ECR:** generated containers use only the app runtime and a health check; image scanning on push is enabled. ECR lifecycle keeps ten images. Build reports are encrypted and private in S3 with a 30-day lifecycle.
+- **EC2 and Systems Manager:** EC2 has no SSH ingress and requires IMDSv2. An instance role pulls only the HYBRIDOPS repository, uses SSM and publishes logs/metrics. Jenkins sends deployment commands through SSM. The previous container is retained until its replacement passes health checks.
+- **CloudWatch:** application and SSM command output are sent to private log groups with 14-day retention. Never add secrets to logs.
+
+The deployment is a student demonstration, not a production multi-tenant service. In particular, CodeBuild runs repository-controlled build scripts. Use only repositories you trust and keep the build role short-lived and scoped.

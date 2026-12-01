@@ -1,10 +1,5 @@
-# Copy to terraform.tfvars and replace each placeholder before planning.
-# This file is ignored by Git. Use only a public Docker Hub image/tag.
-aws_region      = "ap-south-1"
-vpc_id          = "vpc-REPLACE_ME"
-subnet_id       = "subnet-REPLACE_ME_PUBLIC"
-ami_id          = "ami-REPLACE_WITH_CURRENT_AMAZON_LINUX_2023_AMI_IN_AP_SOUTH_1"
-instance_type   = "t3.micro"
-app_cidr        = "YOUR_PUBLIC_IPV4/32"
-vpc_cidr        = "YOUR_VPC_CIDR"
-container_image = "docker.io/YOUR_NAMESPACE/hybridops-portfolio:PUBLIC_BUILD_TAG"
+# Copy to terraform.tfvars and supply IDs from your selected AWS region.
+aws_region   = "ap-south-1"
+vpc_id       = "vpc-REPLACE_ME"
+subnet_id    = "subnet-REPLACE_ME_PUBLIC"
+instance_type = "t3.micro"

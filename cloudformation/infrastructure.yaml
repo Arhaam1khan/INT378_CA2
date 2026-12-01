@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: HYBRIDOPS alternate AWS setup for one app host, ECR and isolated CodeBuild
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+Resources:
+  ApplicationRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hybridops-apps
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EncryptionConfiguration: { EncryptionType: AES256 }
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep ten recent images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+      Tags: [{ Key: Project, Value: HYBRIDOPS }]
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags: [{ Key: Project, Value: HYBRIDOPS }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireReportsAfter30Days
+            Status: Enabled
+            ExpirationInDays: 30
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/codebuild/hybridops-app-build, RetentionInDays: 14 }
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /hybridops/application, RetentionInDays: 14 }
+  DeploymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /hybridops/deployments, RetentionInDays: 14 }
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: codebuild.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: ECRReportsAndOwnLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${BuildLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:CompleteLayerUpload, ecr:InitiateLayerUpload, ecr:PutImage, ecr:UploadLayerPart]
+                Resource: !GetAtt ApplicationRepository.Arn
+              - Effect: Allow
+                Action: [s3:GetBucketAcl, s3:GetBucketLocation]
+                Resource: !GetAtt ReportsBucket.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${ReportsBucket.Arn}/*'
+  ApplicationBuild:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: hybridops-app-build
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 45
+      Artifacts:
+        Type: S3
+        Location: !Ref ReportsBucket
+        Path: reports
+        Name: build-reports
+        Packaging: ZIP
+        OverrideArtifactName: true
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+            variables:
+              GITLEAKS_VERSION: "8.30.1"
+              TRIVY_VERSION: "0.76.2"
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 22
+              commands:
+                - mkdir -p "$HOME/bin" reports
+                - curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C "$HOME/bin" gitleaks
+                - curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | tar -xz -C "$HOME/bin" trivy
+                - "$HOME/bin/gitleaks" version > reports/tool-versions.txt
+                - "$HOME/bin/trivy" --version >> reports/tool-versions.txt
+                - node --version >> reports/tool-versions.txt
+            pre_build:
+              commands:
+                - |
+                  set -euo pipefail
+                  python3 - "$REPOSITORY_URL" "$GIT_REF" <<'PY'
+                  import re, sys
+                  from urllib.parse import urlsplit
+                  repo = urlsplit(sys.argv[1])
+                  parts = repo.path.strip('/').split('/')
+                  if repo.scheme != 'https' or repo.hostname != 'github.com' or repo.username or repo.password or repo.query or repo.fragment or len(parts) != 2:
+                      sys.exit('Invalid GitHub repository URL.')
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+', parts[0]) or not re.fullmatch(r'[A-Za-z0-9_.-]+', parts[1].removesuffix('.git')):
+                      sys.exit('Invalid GitHub repository path.')
+                  if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}', sys.argv[2]) or '..' in sys.argv[2] or '//' in sys.argv[2]:
+                      sys.exit('Invalid branch name.')
+                  PY
+                  git clone --depth 1 --branch "$GIT_REF" "$REPOSITORY_URL" app
+                - |
+                  set -euo pipefail
+                  cd app
+                  if [ ! -f index.html ] && [ ! -f package.json ]; then
+                    echo 'Unsupported application: expected index.html or package.json.'
+                    exit 1
+                  fi
+                  if [ -f package.json ]; then
+                    node -e 'const p=require("./package.json"); console.log(JSON.stringify({name:p.name||"application",scripts:p.scripts||{},dependencies:p.dependencies||{},devDependencies:p.devDependencies||{}}))' > ../reports/application.json
+                    if grep -Eq '"next"[[:space:]]*:' package.json || compgen -G 'next.config.*' >/dev/null; then
+                      APP_KIND=next
+                    elif node -e 'const p=require("./package.json"); process.exit(p.dependencies?.next||p.devDependencies?.next?0:1)'; then
+                      APP_KIND=next
+                    elif node -e 'const p=require("./package.json"); process.exit(p.scripts?.start?0:1)'; then
+                      APP_KIND=node
+                    else
+                      APP_KIND=static
+                    fi
+                  else
+                    APP_KIND=static
+                  fi
+                  echo "$APP_KIND" > ../reports/application-kind.txt
+                  echo "Detected application type: $APP_KIND"
+                - |
+                  set -euo pipefail
+                  export PATH="$HOME/bin:$PATH"
+                  if gitleaks detect --source app --no-git --redact --report-format json --report-path reports/gitleaks.json --exit-code 1 > /tmp/gitleaks-output.txt 2>&1; then
+                    echo 'Gitleaks: no secrets detected.' > reports/gitleaks-result.txt
+                  else
+                    python3 -c 'import json; p="reports/gitleaks.json"; d=json.load(open(p)); print("Gitleaks blocked deployment: %d potential secret(s). Values are redacted." % len(d))' > reports/gitleaks-result.txt || echo 'Gitleaks blocked deployment. Secret values are redacted.' > reports/gitleaks-result.txt
+                    exit 1
+                  fi
+                - "$HOME/bin/trivy" fs --quiet --scanners vuln,misconfig --format json --output reports/trivy-filesystem.json app
+                - |
+                  python3 - <<'PY'
+                  import json, sys
+                  report=json.load(open('reports/trivy-filesystem.json'))
+                  counts={'CRITICAL':0,'HIGH':0,'MEDIUM':0,'LOW':0}
+                  for result in report.get('Results') or []:
+                      for item in result.get('Vulnerabilities') or []:
+                          if item.get('Severity') in counts: counts[item['Severity']]+=1
+                  json.dump(counts,open('reports/vulnerability-summary.json','w'),indent=2)
+                  print('Filesystem findings: %s' % counts)
+                  if counts['CRITICAL']:
+                      sys.exit('Critical vulnerabilities block deployment.')
+                  PY
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  cd app
+                  APP_KIND="$(cat ../reports/application-kind.txt)"
+                  if [ -f package.json ]; then
+                    if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+                    if node -e 'const p=require("./package.json"); process.exit(p.scripts?.test?0:1)'; then
+                      if npm test > ../reports/application-tests.txt 2>&1; then
+                        echo 'Application test command passed.'
+                      else
+                        echo 'Application tests failed; review the archived report.'
+                        exit 1
+                      fi
+                    else
+                      echo 'No test script declared by the application.' > ../reports/application-tests.txt
+                    fi
+                    if [ "$APP_KIND" = node ]; then
+                      node -e 'const p=require("./package.json"); if(!p.scripts?.start){console.error("Node app requires a start script");process.exit(1)}'
+                    fi
+                    if [ "$APP_KIND" = next ]; then
+                      node -e 'const p=require("./package.json"); if(!p.scripts?.build||!p.scripts?.start){console.error("Next.js requires build and start scripts");process.exit(1)}'
+                    fi
+                    if node -e 'const p=require("./package.json"); process.exit(p.scripts?.build?0:1)'; then npm run build; fi
+                  fi
+                  if [ "$APP_KIND" = static ]; then
+                    ROOT=index.html
+                    for candidate in out dist build; do if [ -f "$candidate/index.html" ]; then ROOT="$candidate/index.html"; break; fi; done
+                    if [ "$ROOT" = index.html ]; then BUILD_DIR=.; else BUILD_DIR="$(dirname "$ROOT")"; fi
+                    cat > Dockerfile <<EOF
+                  FROM nginx:stable-alpine
+                  COPY ${BUILD_DIR}/ /usr/share/nginx/html/
+                  RUN sed -i 's/listen       80;/listen       3000;/' /etc/nginx/conf.d/default.conf
+                  EXPOSE 3000
+                  HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1
+                  EOF
+                    DETECTED_FRAMEWORK=static
+                  elif [ "$APP_KIND" = next ]; then
+                    npm prune --omit=dev
+                    cat > Dockerfile <<'EOF'
+                  FROM node:22-alpine
+                  ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0
+                  WORKDIR /app
+                  COPY . .
+                  EXPOSE 3000
+                  HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD node -e "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+                  CMD ["npm","run","start","--","--hostname","0.0.0.0","-p","3000"]
+                  EOF
+                    DETECTED_FRAMEWORK=next
+                  else
+                    npm prune --omit=dev
+                    cat > Dockerfile <<'EOF'
+                  FROM node:22-alpine
+                  ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0
+                  WORKDIR /app
+                  COPY . .
+                  EXPOSE 3000
+                  HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD node -e "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+                  CMD ["npm","start"]
+                  EOF
+                    DETECTED_FRAMEWORK=node
+                  fi
+                  echo "$DETECTED_FRAMEWORK" > ../reports/framework.txt
+                  echo "Detected application type: $DETECTED_FRAMEWORK" > ../reports/framework-summary.txt
+                  printf '.git\n' > .dockerignore
+                  IMAGE_TAG="${ECR_REPOSITORY_URI}:${DEPLOYMENT_ID}"
+                  aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$(echo "$ECR_REPOSITORY_URI" | cut -d/ -f1)"
+                  docker build --pull --tag "$IMAGE_TAG" .
+                  "$HOME/bin/trivy" image --quiet --scanners vuln,misconfig --format json --output ../reports/trivy-image.json "$IMAGE_TAG"
+                  python3 - <<'PY'
+                  import json,sys
+                  d=json.load(open('../reports/trivy-image.json'))
+                  count=sum(1 for r in d.get('Results') or [] for v in r.get('Vulnerabilities') or [] if v.get('Severity')=='CRITICAL')
+                  print('Critical image vulnerabilities: %d' % count)
+                  if count: sys.exit('Critical image vulnerabilities block deployment.')
+                  PY
+                  docker push "$IMAGE_TAG"
+                  printf 'IMAGE_URI=%s\nFRAMEWORK=%s\n' "$IMAGE_TAG" "$DETECTED_FRAMEWORK" > ../reports/deployment.env
+            post_build:
+              commands:
+                - echo "CodeBuild completed with status $CODEBUILD_BUILD_SUCCEEDING" > reports/build-result.txt
+                - test -d reports
+          artifacts:
+            base-directory: reports
+            files:
+              - '**/*'
+            name: "$DEPLOYMENT_ID"
+            discard-paths: no
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: ECR_REPOSITORY_URI, Value: !GetAtt ApplicationRepository.RepositoryUri }
+          - { Name: REPORTS_BUCKET, Value: !Ref ReportsBucket }
+          - { Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region }
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogGroup }
+      Tags: [{ Key: Project, Value: HYBRIDOPS }]
+  ApplicationSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP for the demonstration app; no SSH
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+      SecurityGroupEgress:
+        - { IpProtocol: -1, FromPort: -1, ToPort: -1, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Project, Value: HYBRIDOPS }]
+  ApplicationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: PullApplicationImageAndWriteLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !GetAtt ApplicationRepository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub '${ApplicationLogGroup.Arn}:*'
+                  - !Sub '${DeploymentLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: '*'
+                Condition: { StringEquals: { cloudwatch:namespace: HYBRIDOPS/EC2 } }
+  ApplicationProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref ApplicationRole] }
+  ApplicationInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ApplicationProfile
+      SubnetId: !Ref PublicSubnetId
+      SecurityGroupIds: [!Ref ApplicationSecurityGroup]
+      MetadataOptions: { HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1 }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { Encrypted: true, VolumeType: gp3, VolumeSize: 12, DeleteOnTermination: true }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker amazon-cloudwatch-agent
+          systemctl enable --now docker
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'JSON'
+          {"agent":{"metrics_collection_interval":60},"metrics":{"namespace":"HYBRIDOPS/EC2","append_dimensions":{"InstanceId":"${!aws:InstanceId}"},"metrics_collected":{"cpu":{"measurement":["cpu_usage_idle","cpu_usage_user","cpu_usage_system"]},"mem":{"measurement":["mem_used_percent"]},"disk":{"measurement":["used_percent"],"resources":["/"]},"net":{"measurement":["bytes_sent","bytes_recv"]}}},"logs":{"logs_collected":{"files":{"collect_list":[{"file_path":"/var/log/messages","log_group_name":"/hybridops/deployments","log_stream_name":"{instance_id}"}]}}}}
+          JSON
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json -s
+          systemctl enable --now amazon-ssm-agent || true
+      Tags: [{ Key: Name, Value: hybridops-app }, { Key: Project, Value: HYBRIDOPS }]
+Outputs:
+  EcrRepositoryUri: { Value: !GetAtt ApplicationRepository.RepositoryUri }
+  EcrRepositoryName: { Value: !Ref ApplicationRepository }
+  CodeBuildProjectName: { Value: !Ref ApplicationBuild }
+  ReportsBucket: { Value: !Ref ReportsBucket }
+  InstanceId: { Value: !Ref ApplicationInstance }
+  ApplicationUrl: { Value: !Sub 'http://${ApplicationInstance.PublicIp}' }

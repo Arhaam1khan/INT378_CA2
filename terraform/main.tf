@@ -9,176 +9,285 @@ terraform {
 }
 
 provider "aws" {
-  region  = var.aws_region
-  profile = var.aws_profile
+  region = var.aws_region
 }
 
-variable "enable_aws_provisioning" {
-  description = "Opt in to creating billable AWS resources. Keep false for local simulation and validation."
-  type        = bool
-  default     = false
+data "aws_partition" "current" {}
+
+resource "aws_ecr_repository" "application" {
+  name                 = "hybridops-apps"
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = true
+
+  image_scanning_configuration { scan_on_push = true }
+  encryption_configuration { encryption_type = "AES256" }
+  tags = { Project = "HYBRIDOPS", ManagedBy = "Terraform" }
 }
 
-variable "aws_action_approval" {
-  description = "Guard value required by managed provisioning workflows. Never put credentials here."
-  type        = string
-  default     = ""
-  sensitive   = true
+resource "aws_ecr_lifecycle_policy" "application" {
+  repository = aws_ecr_repository.application.name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep ten recent images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 10
+      }
+      action = { type = "expire" }
+    }]
+  })
 }
 
-variable "aws_profile" {
-  description = "Explicit AWS CLI profile configured for IAM Identity Center or temporary credentials."
-  type        = string
+resource "aws_s3_bucket" "reports" {
+  bucket_prefix = "hybridops-reports-"
+  force_destroy = true
+  tags          = { Project = "HYBRIDOPS", ManagedBy = "Terraform" }
 }
 
-variable "aws_region" {
-  description = "AWS region where the demo overflow instance will be created"
-  type        = string
-  default     = "ap-south-1"
-  validation {
-    condition     = var.aws_region == "ap-south-1"
-    error_message = "The HYBRIDOPS classroom deployment is restricted to ap-south-1."
+resource "aws_s3_bucket_public_access_block" "reports" {
+  bucket                  = aws_s3_bucket.reports.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
   }
 }
 
-variable "vpc_id" {
-  description = "Existing VPC ID"
-  type        = string
-  default     = ""
-}
-
-variable "subnet_id" {
-  description = "Existing public subnet ID with a route to an internet gateway"
-  type        = string
-  default     = ""
-}
-
-variable "ami_id" {
-  description = "Current Amazon Linux 2023 AMI ID for the selected region and architecture"
-  type        = string
-  default     = ""
-}
-
-variable "instance_type" {
-  type    = string
-  default = "t3.micro"
-}
-
-variable "app_cidr" {
-  description = "Your public IPv4 address with /32, allowed to access the demo site on TCP/80"
-  type        = string
-  default     = ""
-  validation {
-    condition = var.app_cidr == "" || (
-      can(regex("^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$", var.app_cidr)) &&
-      can(cidrhost(var.app_cidr, 0))
-    )
-    error_message = "app_cidr must be your valid public IPv4 address with exactly /32."
+resource "aws_s3_bucket_lifecycle_configuration" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  rule {
+    id     = "expire-build-reports"
+    status = "Enabled"
+    expiration { days = 30 }
   }
 }
 
-variable "vpc_cidr" {
-  description = "CIDR of the existing VPC, used to scope DNS egress"
-  type        = string
-  default     = ""
+resource "aws_cloudwatch_log_group" "build" {
+  name              = "/aws/codebuild/hybridops-app-build"
+  retention_in_days = 14
+  tags              = { Project = "HYBRIDOPS" }
 }
 
-variable "container_image" {
-  description = "Public image URI built from the HYBRIDOPS portfolio pipeline"
-  type        = string
-  default     = ""
+resource "aws_cloudwatch_log_group" "application" {
+  name              = "/hybridops/application"
+  retention_in_days = 14
+  tags              = { Project = "HYBRIDOPS" }
 }
 
-resource "aws_security_group" "overflow" {
-  count       = var.enable_aws_provisioning ? 1 : 0
-  name        = "hybridops-overflow"
-  description = "Restricted HTTP ingress for HYBRIDOPS demonstration"
+resource "aws_cloudwatch_log_group" "deployments" {
+  name              = "/hybridops/deployments"
+  retention_in_days = 14
+  tags              = { Project = "HYBRIDOPS" }
+}
+
+resource "aws_iam_role" "codebuild" {
+  name = "hybridops-codebuild"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "codebuild.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "codebuild" {
+  name = "build-ecr-and-reports"
+  role = aws_iam_role.codebuild.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.build.arn}:*"
+      },
+      { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
+      {
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:InitiateLayerUpload",
+          "ecr:PutImage", "ecr:UploadLayerPart"
+        ]
+        Resource = aws_ecr_repository.application.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetBucketAcl", "s3:GetBucketLocation"]
+        Resource = aws_s3_bucket.reports.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:AbortMultipartUpload"]
+        Resource = "${aws_s3_bucket.reports.arn}/*"
+      }
+    ]
+  })
+}
+
+resource "aws_codebuild_project" "application" {
+  name           = "hybridops-app-build"
+  description    = "Isolated build and security scans for public GitHub repositories"
+  service_role   = aws_iam_role.codebuild.arn
+  build_timeout  = 45
+  queued_timeout = 60
+
+  artifacts {
+    type                   = "S3"
+    location               = aws_s3_bucket.reports.id
+    path                   = "reports"
+    name                   = "build-reports"
+    packaging              = "ZIP"
+    override_artifact_name = true
+  }
+  source {
+    type      = "NO_SOURCE"
+    buildspec = file("${path.module}/../build/buildspec.yml")
+  }
+  environment {
+    compute_type                = "BUILD_GENERAL1_SMALL"
+    image                       = "aws/codebuild/standard:7.0"
+    type                        = "LINUX_CONTAINER"
+    image_pull_credentials_type = "CODEBUILD"
+    privileged_mode             = true
+
+    environment_variable {
+      name  = "ECR_REPOSITORY_URI"
+      value = aws_ecr_repository.application.repository_url
+    }
+    environment_variable {
+      name  = "REPORTS_BUCKET"
+      value = aws_s3_bucket.reports.id
+    }
+    environment_variable {
+      name  = "AWS_DEFAULT_REGION"
+      value = var.aws_region
+    }
+  }
+  logs_config {
+    cloudwatch_logs {
+      status     = "ENABLED"
+      group_name = aws_cloudwatch_log_group.build.name
+    }
+  }
+  tags = { Project = "HYBRIDOPS", ManagedBy = "Terraform" }
+}
+
+resource "aws_iam_role" "instance" {
+  name = "hybridops-app-instance"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ssm" {
+  role       = aws_iam_role.instance.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_role_policy" "instance" {
+  name = "pull-images-and-write-app-logs"
+  role = aws_iam_role.instance.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
+      {
+        Effect   = "Allow"
+        Action   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
+        Resource = aws_ecr_repository.application.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = ["${aws_cloudwatch_log_group.application.arn}:*", "${aws_cloudwatch_log_group.deployments.arn}:*"]
+      },
+      {
+        Effect    = "Allow"
+        Action    = ["cloudwatch:PutMetricData"]
+        Resource  = "*"
+        Condition = { StringEquals = { "cloudwatch:namespace" = "HYBRIDOPS/EC2" } }
+      }
+    ]
+  })
+}
+
+resource "aws_iam_instance_profile" "application" {
+  name = "hybridops-app-instance"
+  role = aws_iam_role.instance.name
+}
+
+resource "aws_security_group" "application" {
+  name_prefix = "hybridops-app-"
+  description = "Public HTTP application access; management uses SSM, with no SSH"
   vpc_id      = var.vpc_id
-
-  lifecycle {
-    precondition {
-      condition     = var.aws_action_approval == "APPROVE-HYBRIDOPS-AWS-PROVISIONING"
-      error_message = "Provisioning is guarded. Use scripts/Invoke-HYBRIDOPS-Terraform.ps1 after reviewing and explicitly approving the action."
-    }
-    precondition {
-      condition     = length(var.vpc_id) > 0 && length(var.app_cidr) > 0 && length(var.vpc_cidr) > 0
-      error_message = "Set a VPC ID, VPC CIDR, and your public IPv4 /32 ingress address before provisioning."
-    }
-  }
-
   ingress {
-    description = "HTTP from the trusted demo ingress only"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = [var.app_cidr]
-  }
-
-  egress {
-    description = "DNS to the existing VPC resolver"
-    from_port   = 53
-    to_port     = 53
-    protocol    = "udp"
-    cidr_blocks = [var.vpc_cidr]
-  }
-
-  egress {
-    description = "DNS to the existing VPC resolver"
-    from_port   = 53
-    to_port     = 53
-    protocol    = "tcp"
-    cidr_blocks = [var.vpc_cidr]
-  }
-
-  egress {
-    description = "HTTPS to package repositories and the public container registry"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    description = "HTTP to package mirrors that do not offer HTTPS"
+    description = "Public demo application HTTP"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
-
-  tags = {
-    Project = "INT378-HYBRIDOPS"
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
   }
+  tags = { Project = "HYBRIDOPS", ManagedBy = "Terraform" }
 }
 
-resource "aws_instance" "overflow" {
-  count                       = var.enable_aws_provisioning ? 1 : 0
-  ami                         = var.ami_id
+data "aws_ssm_parameter" "al2023" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+}
+
+resource "aws_instance" "application" {
+  ami                         = data.aws_ssm_parameter.al2023.value
   instance_type               = var.instance_type
   subnet_id                   = var.subnet_id
-  vpc_security_group_ids      = [aws_security_group.overflow[0].id]
+  vpc_security_group_ids      = [aws_security_group.application.id]
+  iam_instance_profile        = aws_iam_instance_profile.application.name
   associate_public_ip_address = true
-  user_data_replace_on_change = true
-
-  user_data = <<-USERDATA
+  user_data_replace_on_change = false
+  user_data                   = <<-USERDATA
     #!/bin/bash
     set -euo pipefail
-    dnf update -y
-    dnf install -y docker
+    dnf install -y docker amazon-cloudwatch-agent
     systemctl enable --now docker
-    docker pull ${var.container_image}
-    docker run -d --restart unless-stopped --name hybridops-portfolio \\
-      --health-cmd='wget -q -O /dev/null http://127.0.0.1/ || exit 1' \\
-      --health-interval=10s --health-timeout=3s --health-retries=12 --health-start-period=15s \\
-      -p 80:80 ${var.container_image}
-    for attempt in $(seq 1 30); do
-      state=$(docker inspect --format '{{.State.Health.Status}}' hybridops-portfolio)
-      if [ "$state" = healthy ]; then exit 0; fi
-      if [ "$state" = unhealthy ]; then break; fi
-      sleep 5
-    done
-    echo "HYBRIDOPS application health check failed" >&2
-    exit 1
+    cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'JSON'
+    {
+      "agent": {"metrics_collection_interval": 60},
+      "metrics": {
+        "namespace": "HYBRIDOPS/EC2",
+        "append_dimensions": {"InstanceId": "$${aws:InstanceId}"},
+        "metrics_collected": {
+          "cpu": {"measurement": ["cpu_usage_idle", "cpu_usage_user", "cpu_usage_system"]},
+          "mem": {"measurement": ["mem_used_percent"]},
+          "disk": {"measurement": ["used_percent"], "resources": ["/"]},
+          "net": {"measurement": ["bytes_sent", "bytes_recv"]}
+        }
+      },
+      "logs": {"logs_collected": {"files": {"collect_list": [
+        {"file_path": "/var/log/messages", "log_group_name": "/hybridops/deployments", "log_stream_name": "{instance_id}"}
+      ]}}}
+    }
+    JSON
+    /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json -s
+    systemctl enable --now amazon-ssm-agent || true
   USERDATA
 
   metadata_options {
@@ -186,36 +295,11 @@ resource "aws_instance" "overflow" {
     http_tokens                 = "required"
     http_put_response_hop_limit = 1
   }
-
   root_block_device {
     encrypted             = true
     volume_type           = "gp3"
-    volume_size           = 8
+    volume_size           = 12
     delete_on_termination = true
   }
-
-  lifecycle {
-    precondition {
-      condition     = length(var.subnet_id) > 0 && length(var.ami_id) > 0 && length(var.container_image) > 0
-      error_message = "Set a subnet, AMI, and container image before provisioning."
-    }
-  }
-
-  tags = {
-    Name      = "hybridops-overflow"
-    Project   = "INT378-HYBRIDOPS"
-    ManagedBy = "Terraform"
-  }
-}
-
-output "overflow_instance_id" {
-  value = try(aws_instance.overflow[0].id, null)
-}
-
-output "overflow_public_ip" {
-  value = try(aws_instance.overflow[0].public_ip, null)
-}
-
-output "overflow_app_url" {
-  value = try("http://${aws_instance.overflow[0].public_ip}", null)
+  tags = { Name = "hybridops-app", Project = "HYBRIDOPS", ManagedBy = "Terraform" }
 }
