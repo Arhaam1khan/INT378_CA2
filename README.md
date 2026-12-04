@@ -3,7 +3,7 @@
 HYBRIDOPS is a small private dashboard and deployment pipeline. Paste a public GitHub repository, choose a branch if needed, and Jenkins asks AWS CodeBuild to build and scan it. A passing image is stored in ECR and deployed to one EC2 host using Systems Manager.
 
 The homelab runs only the dashboard and Jenkins orchestration. Submitted repository code runs in AWS CodeBuild, never on the homelab Jenkins agent.
-
+REPORT: https://drive.google.com/file/d/1NztM3gXasNuGADYVDWKYrs__iQvOvvtG/view?usp=sharing
 ## Deployment flow
 
 ```mermaid
